@@ -179,16 +179,23 @@ db = client["ecs_database"]
 
 ------------------------------------------------------------
 
-7. Optional: Environment Variables
+7. Environment Variables
 
-Create .env file:
-MONGO_URI=mongodb://localhost:27017/
-SECRET_KEY=your_secret
-EMAIL_USER=your_email
-EMAIL_PASS=your_email_password
+Copy `.env.example` to `backend/.env` and fill it in:
 
-Install dotenv:
-pip install python-dotenv
+| Variable | Meaning | If empty |
+|---|---|---|
+| `SECRET_KEY` | Signs the admin login tokens | A random key at every start |
+| `ADMIN_USERNAME` | Name of the first admin | `admin` |
+| `ADMIN_PASSWORD` | Password of the first admin | A random one, shown once in the backend window |
+
+The first admin is created when `backend/users/admins.json` doesn't exist yet.
+
+Admin routes (`/data`, `/add`, `/update`, `/delete`, `/emergencies/all`, `/nodes/register`) need the token that `/admin/otp/verify` returns after password and OTP, sent as `Authorization: Bearer <token>`.
+
+Run the backend tests:
+cd backend
+python -m unittest -v
 
 ------------------------------------------------------------
 

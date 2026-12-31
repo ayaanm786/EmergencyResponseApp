@@ -446,7 +446,7 @@ const AdminTwoFactor = ({ onBack }) => {
                 setStatusMessage(data.message || 'OTP verified. Opening admin panel...');
                 setStatusType('success');
                 setTimeout(() => {
-                    window.open(`${API_URL}/`, '_blank', 'noopener,noreferrer');
+                    window.open(`${API_URL}/#token=${encodeURIComponent(data.token)}`, '_blank', 'noopener,noreferrer');
                     resetState();
                     onBack();
                 }, 800);

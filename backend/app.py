@@ -3,16 +3,20 @@ import hashlib
 import json
 import uuid
 import os
+import secrets
 import threading
-from datetime import datetime
+from functools import wraps
 from urllib.parse import urlparse
 
 import requests
 import random
 import bcrypt
 import jwt
+from dotenv import load_dotenv
 from flask import Flask, jsonify, request, render_template_string
 from flask_cors import CORS
+
+load_dotenv()
 
 
 # --- Part 1: Blockchain Logic (from blockchain.py) ---
@@ -226,8 +230,9 @@ DATA_DIR = "data"
 for directory in [USERS_DIR, DATA_DIR]:
     os.makedirs(directory, exist_ok=True)
 
-# JWT Secret Key (in production, use environment variable)
-JWT_SECRET = "emergency_coordination_secret_key_2024"
+# Secrets come from environment variables or a .env file (see .env.example), never from the code.
+# Without SECRET_KEY a random key is used, so admins have to log in again after a restart.
+JWT_SECRET = os.getenv("SECRET_KEY") or secrets.token_hex(32)
 JWT_ALGORITHM = "HS256"
 
 
@@ -249,11 +254,16 @@ def load_users(role):
     if not os.path.exists(filepath):
         # Initialize with seed admin if admins.json doesn't exist
         if role == "admins":
+            username = os.getenv("ADMIN_USERNAME") or "admin"
+            password = os.getenv("ADMIN_PASSWORD")
+            if not password:
+                password = secrets.token_urlsafe(12)
+                print(f"First admin created. Username: {username}  Password: {password}  (shown only once)")
             seed_admin = [{
                 "id": "seed-admin-001",
-                "username": "ayaanm786",
-                "password": bcrypt.hashpw("786007".encode(), bcrypt.gensalt()).decode(),
-                "fullName": "Mohammed Ayaan Asfaq Malek",
+                "username": username,
+                "password": bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode(),
+                "fullName": "Administrator",
                 "profession": "Admin"
             }]
             save_users(role, seed_admin)
@@ -682,6 +692,42 @@ def _verify_admin_otp(username, otp):
     return False, f"Invalid OTP. {remaining} attempt(s) remaining."
 
 
+# --- Admin Login Tokens (JWT) ---
+def create_admin_token(username):
+    """Signs a token that is valid for one hour. Only given out after password and OTP."""
+    return jwt.encode({
+        'username': username,
+        'role': 'admin',
+        'exp': int(time.time()) + 3600
+    }, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def admin_required(f):
+    """Decorator for admin routes: the request must carry a valid admin token."""
+
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        header = request.headers.get('Authorization', '')
+        if not header.startswith('Bearer '):
+            return jsonify({'status': 'error', 'message': 'Admin login required.'}), 401
+
+        try:
+            claims = jwt.decode(header[7:], JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        except jwt.ExpiredSignatureError:
+            return jsonify({'status': 'error', 'message': 'Session expired. Please log in again.'}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({'status': 'error', 'message': 'Invalid token.'}), 401
+
+        # The account must still exist, so deleting an admin also ends their access
+        _, category, _ = find_user_by_username(claims.get('username'))
+        if claims.get('role') != 'admin' or category != 'admins':
+            return jsonify({'status': 'error', 'message': 'Admin login required.'}), 401
+
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
 # --- Part 4: HTML Template for Admin UI ---
 ADMIN_UI_TEMPLATE = """
 <!DOCTYPE html>
@@ -768,9 +814,34 @@ ADMIN_UI_TEMPLATE = """
     <script>
         // --- ADMIN PANEL JAVASCRIPT ---
         const API_URL = window.location.origin;
+
+        // The app opens this page with the login token after the "#". That part of an address is never
+        // sent to the server. Keep the token for this tab only and remove it from the address bar.
+        const tokenInAddress = new URLSearchParams(window.location.hash.slice(1)).get('token');
+        if (tokenInAddress) {
+            sessionStorage.setItem('adminToken', tokenInAddress);
+            history.replaceState(null, '', window.location.pathname);
+        }
+
+        // Users write names and reports. Show them as plain text, so that HTML in them can't run in this page.
+        function esc(value) {
+            return String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+        }
+
+        // Like fetch, but sends the login token
+        async function adminFetch(url, options = {}) {
+            const headers = { ...options.headers, 'Authorization': `Bearer ${sessionStorage.getItem('adminToken') || ''}` };
+            const response = await fetch(url, { ...options, headers });
+            if (response.status === 401) {
+                document.getElementById('db-view').innerHTML = '<p class="text-center text-xl text-red-500">Please log in as admin in the ECS app to open this panel.</p>';
+            }
+            return response;
+        }
+
         async function fetchAllData() {
             try {
-                const response = await fetch(`${API_URL}/data`); 
+                const response = await adminFetch(`${API_URL}/data`); 
+                if (response.status === 401) return;
                 if (!response.ok) throw new Error('Network response was not ok');
                 const data = await response.json();
                 renderUserData(data);
@@ -783,7 +854,7 @@ ADMIN_UI_TEMPLATE = """
             if (!confirm('Are you sure you want to delete this USER record?')) return;
             const path = subCategory ? `${category}/${subCategory}` : category;
             try {
-                const response = await fetch(`${API_URL}/delete/${path}/${id}`, { method: 'DELETE' });
+                const response = await adminFetch(`${API_URL}/delete/${path}/${id}`, { method: 'DELETE' });
                 const result = await response.json();
                 if (result.status !== 'success') alert('Error deleting record: ' + result.message);
                 fetchAllData();
@@ -843,34 +914,35 @@ ADMIN_UI_TEMPLATE = """
             // Handle 'profession' field
             if (type !== 'admins' && type !== 'citizens' && type) {
                  const defaultProfession = type ? type.charAt(0).toUpperCase() + type.slice(1, -1) : '';
-                 fieldsHtml += `<div><label for="edit-profession">Profession/Role</label><input type="text" id="edit-profession" value="${data.profession || defaultProfession}" required></div>`;
+                 fieldsHtml += `<div><label for="edit-profession">Profession/Role</label><input type="text" id="edit-profession" value="${esc(data.profession || defaultProfession)}" required></div>`;
             } else if (type === 'citizens') {
-                 fieldsHtml += `<div><label for="edit-profession">Profession/Role</label><input type="text" id="edit-profession" value="${data.profession || 'Citizen'}"></div>`;
+                 fieldsHtml += `<div><label for="edit-profession">Profession/Role</label><input type="text" id="edit-profession" value="${esc(data.profession || 'Citizen')}"></div>`;
             }
 
             // Taskforce-specific fields
             if (type === 'paramedics') {
-                fieldsHtml += `<div><label for="edit-medicalField">Medical Field</label><input type="text" id="edit-medicalField" value="${data.medicalField || ''}"></div>`;
-                fieldsHtml += `<div><label for="edit-jobExperience">Job Experience</label><input type="text" id="edit-jobExperience" value="${data.jobExperience || ''}"></div>`;
+                fieldsHtml += `<div><label for="edit-medicalField">Medical Field</label><input type="text" id="edit-medicalField" value="${esc(data.medicalField || '')}"></div>`;
+                fieldsHtml += `<div><label for="edit-jobExperience">Job Experience</label><input type="text" id="edit-jobExperience" value="${esc(data.jobExperience || '')}"></div>`;
             } else if (type === 'police') {
-                fieldsHtml += `<div><label for="edit-rank">Rank</label><input type="text" id="edit-rank" value="${data.rank || ''}"></div>`;
-                fieldsHtml += `<div><label for="edit-stationPosting">Station Posting</label><input type="text" id="edit-stationPosting" value="${data.stationPosting || ''}"></div>`;
+                fieldsHtml += `<div><label for="edit-rank">Rank</label><input type="text" id="edit-rank" value="${esc(data.rank || '')}"></div>`;
+                fieldsHtml += `<div><label for="edit-stationPosting">Station Posting</label><input type="text" id="edit-stationPosting" value="${esc(data.stationPosting || '')}"></div>`;
             } else if (type === 'firefighters') {
-                fieldsHtml += `<div><label for="edit-currentStation">Current Station</label><input type="text" id="edit-currentStation" value="${data.currentStation || ''}"></div>`;
-                fieldsHtml += `<div><label for="edit-workExperience">Work Experience</label><input type="text" id="edit-workExperience" value="${data.workExperience || ''}"></div>`;
+                fieldsHtml += `<div><label for="edit-currentStation">Current Station</label><input type="text" id="edit-currentStation" value="${esc(data.currentStation || '')}"></div>`;
+                fieldsHtml += `<div><label for="edit-workExperience">Work Experience</label><input type="text" id="edit-workExperience" value="${esc(data.workExperience || '')}"></div>`;
             } 
             // Citizen-specific fields (now flat)
             else if (type === 'citizens') {
-                 fieldsHtml += `<div><label for="edit-phone1">Phone 1</label><input type="text" id="edit-phone1" value="${data.phone1 || ''}"></div>`;
-                 fieldsHtml += `<div><label for="edit-address">Address</label><textarea id="edit-address">${data.address || ''}</textarea></div>`;
+                 fieldsHtml += `<div><label for="edit-phone1">Phone 1</label><input type="text" id="edit-phone1" value="${esc(data.phone1 || '')}"></div>`;
+                 fieldsHtml += `<div><label for="edit-address">Address</label><textarea id="edit-address">${esc(data.address || '')}</textarea></div>`;
             }
             // Volunteer-specific fields (now flat)
             else if (type === 'volunteers') {
-                 fieldsHtml += `<div><label for="edit-phone">Phone</label><input type="text" id="edit-phone" value="${data.phone || ''}"></div>`;
-                 fieldsHtml += `<div><label for="edit-aadhar">Aadhar</label><input type="text" id="edit-aadhar" value="${data.aadhar || ''}"></div>`;
+                 fieldsHtml += `<div><label for="edit-phone">Phone</label><input type="text" id="edit-phone" value="${esc(data.phone || '')}"></div>`;
+                 fieldsHtml += `<div><label for="edit-aadhar">Aadhar</label><input type="text" id="edit-aadhar" value="${esc(data.aadhar || '')}"></div>`;
             }
 
-            container.innerHTML += fieldsHtml;
+            // Not innerHTML +=, because that would rebuild the type list and clear the chosen type
+            container.insertAdjacentHTML('beforeend', fieldsHtml);
         }
         async function handleUserFormSubmit(event) {
             event.preventDefault();
@@ -959,7 +1031,7 @@ ADMIN_UI_TEMPLATE = """
             }
 
             try {
-                const response = await fetch(apiUrl, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(recordData) });
+                const response = await adminFetch(apiUrl, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(recordData) });
                 const result = await response.json();
                 if (result.status !== 'success') alert(`Error saving user: ${result.message}`);
                 else {
@@ -1016,12 +1088,12 @@ ADMIN_UI_TEMPLATE = """
                     const displayUsername = record.username || 'N/A';
                     tableHtml += `
                         <tr class="border-b border-gray-700 hover:bg-gray-700/50">
-                            <td class="px-4 py-4 font-medium">${displayUsername}</td>
+                            <td class="px-4 py-4 font-medium">${esc(displayUsername)}</td>
                             ${isTaskforce ? `<td class="px-4 py-4 capitalize">${subCategory || 'N/A'}</td>` : ''}
-                            <td class="px-4 py-4">${record.fullName || 'N/A'}</td>
-                            <td class."px-4 py-4"><pre>${JSON.stringify(detailsToShow, null, 2)}</pre></td>
+                            <td class="px-4 py-4">${esc(record.fullName || 'N/A')}</td>
+                            <td class."px-4 py-4"><pre>${esc(JSON.stringify(detailsToShow, null, 2))}</pre></td>
                              <td class="px-4 py-4 space-x-2 whitespace-nowrap">
-                                <button onclick='openEditModal("${categoryName}", "${subCategory || ''}", "${recordId}", ${JSON.stringify(editData)})' class="btn btn-edit rounded px-3 py-1 text-xs">Edit</button>
+                                <button onclick='openEditModal("${categoryName}", "${subCategory || ''}", "${recordId}", ${esc(JSON.stringify(editData))})' class="btn btn-edit rounded px-3 py-1 text-xs">Edit</button>
                                 <button onclick="deleteUser('${categoryName}', '${subCategory || ''}', '${recordId}')" class="btn btn-delete rounded px-3 py-1 text-xs">Delete</button>
                             </td>
                         </tr>`;
@@ -1069,10 +1141,10 @@ ADMIN_UI_TEMPLATE = """
                         }
                         return `
                             <div class="border border-gray-700 rounded-lg p-3 bg-gray-900/60">
-                                <p class="text-sm text-gray-300"><span class="font-semibold">Reporter:</span> ${emergency.sender || 'N/A'}</p>
-                                <p class="text-sm text-gray-300"><span class="font-semibold">Details:</span> ${emergency.details || 'N/A'}</p>
+                                <p class="text-sm text-gray-300"><span class="font-semibold">Reporter:</span> ${esc(emergency.sender || 'N/A')}</p>
+                                <p class="text-sm text-gray-300"><span class="font-semibold">Details:</span> ${esc(emergency.details || 'N/A')}</p>
                                 <p class="text-sm text-gray-300"><span class="font-semibold">Location:</span> ${locationDisplay}</p>
-                                <p class="text-sm text-gray-300"><span class="font-semibold">Resources:</span> ${resources}</p>
+                                <p class="text-sm text-gray-300"><span class="font-semibold">Resources:</span> ${esc(resources)}</p>
                                 <p class="text-xs text-gray-500">Reported: ${formatTimestamp(emergency.timestamp)}</p>
                             </div>
                         `;
@@ -1082,13 +1154,13 @@ ADMIN_UI_TEMPLATE = """
                 return `
                     <div class="card p-4 md:p-6 rounded-lg border border-gray-700 bg-gray-900/60">
                         <div class="flex flex-wrap items-center justify-between gap-3">
-                            <h3 class="text-xl font-semibold text-white">Block #${block.index ?? 'N/A'}</h3>
-                            <span class="text-xs uppercase tracking-wide text-indigo-300 bg-indigo-500/10 px-3 py-1 rounded-full border border-indigo-500/30">Proof ${block.proof ?? 'N/A'}</span>
+                            <h3 class="text-xl font-semibold text-white">Block #${esc(block.index ?? 'N/A')}</h3>
+                            <span class="text-xs uppercase tracking-wide text-indigo-300 bg-indigo-500/10 px-3 py-1 rounded-full border border-indigo-500/30">Proof ${esc(block.proof ?? 'N/A')}</span>
                         </div>
                         <div class="mt-4 space-y-2 text-sm text-gray-300">
                             <p><span class="font-semibold">Timestamp:</span> ${formatTimestamp(block.timestamp)}</p>
-                            <p class="break-all"><span class="font-semibold">Hash:</span> ${block.hash || 'N/A'}</p>
-                            <p class="break-all"><span class="font-semibold">Previous Hash:</span> ${block.previous_hash || 'N/A'}</p>
+                            <p class="break-all"><span class="font-semibold">Hash:</span> ${esc(block.hash || 'N/A')}</p>
+                            <p class="break-all"><span class="font-semibold">Previous Hash:</span> ${esc(block.previous_hash || 'N/A')}</p>
                         </div>
                         <div class="mt-4 space-y-3">
                             <h4 class="text-sm font-semibold text-gray-200 uppercase tracking-wide">Emergencies</h4>
@@ -1162,8 +1234,10 @@ ADMIN_UI_TEMPLATE = """
                 }
                 const data = await response.json();
                 if (statusEl) {
-                    statusEl.innerText = data.message || 'Consensus completed.';
-                    statusEl.classList.add('text-green-400');
+                    statusEl.innerText = data.valid
+                        ? `Chain is valid. ${data.message}.`
+                        : 'Chain is INVALID: a block was changed or a link is broken.';
+                    statusEl.classList.add(data.valid ? 'text-green-400' : 'text-red-500');
                 }
                 if (Array.isArray(data.chain)) {
                     renderBlockchain(data.chain);
@@ -1219,6 +1293,7 @@ def admin_ui():
 
 
 @app.route('/data', methods=['GET'])
+@admin_required
 def get_all_data_route():
     """Returns all user data for the admin panel."""
     return jsonify(get_all_data())
@@ -1226,6 +1301,7 @@ def get_all_data_route():
 
 @app.route('/add/<category>', methods=['POST'])
 @app.route('/add/<category>/<sub_category>', methods=['POST'])
+@admin_required
 def admin_add_record_route(category, sub_category=None):
     """Adds a USER record from the admin panel."""
     data = request.get_json()
@@ -1236,6 +1312,7 @@ def admin_add_record_route(category, sub_category=None):
 
 
 @app.route('/update/<username>', methods=['PUT'])
+@admin_required
 def admin_update_record_route(username):
     """Updates a USER record from the admin panel."""
     data_to_update = request.get_json()
@@ -1247,6 +1324,7 @@ def admin_update_record_route(username):
 
 @app.route('/delete/<category>/<record_id>', methods=['DELETE'])
 @app.route('/delete/<category>/<sub_category>/<record_id>', methods=['DELETE'])
+@admin_required
 def admin_delete_record_route(category, record_id, sub_category=None):
     """Deletes a USER record by ID from the admin panel."""
     success, error_msg = delete_user_by_id(category, sub_category, record_id)
@@ -1377,14 +1455,6 @@ def login_route():
         if 'details' in user:
             safe_user_data['details'] = user.get('details')
 
-        # Generate JWT token for admin only
-        if category_path == 'admins':
-            token = jwt.encode({
-                'username': username,
-                'exp': datetime.utcnow().timestamp() + 3600  # 1 hour expiry
-            }, JWT_SECRET, algorithm=JWT_ALGORITHM)
-            safe_user_data['token'] = token
-
         return jsonify({
             'status': 'success',
             'message': 'Login successful!',
@@ -1397,6 +1467,7 @@ def login_route():
 
 # --- Part 7: DApp/Blockchain API Endpoints ---
 @app.route('/nodes/register', methods=['POST'])
+@admin_required
 def register_nodes():
     """
     Registers new nodes with the blockchain.
@@ -1437,6 +1508,7 @@ def consensus():
 
     response = {
         'message': 'Chain replaced' if replaced else 'Chain is authoritative',
+        'valid': blockchain.valid_chain(blockchain.chain),
         'chain': blockchain.chain,
         'length': len(blockchain.chain)
     }
@@ -1506,7 +1578,8 @@ def admin_verify_otp():
         return jsonify({
             'status': 'success',
             'message': message,
-            'remaining_time': remaining_time
+            'remaining_time': remaining_time,
+            'token': create_admin_token(username)
         }), 200
     else:
         return jsonify({
@@ -1553,7 +1626,8 @@ def mine():
     last_block = blockchain.last_block
     last_proof = last_block['proof']
     proof = blockchain.proof_of_work(last_proof)
-    previous_hash = blockchain.hash(last_block)
+    # Use the stored hash: hashing the block again would include its own 'hash' field
+    previous_hash = last_block['hash']
     block = blockchain.new_block(proof, previous_hash)
 
     # Mark emergencies as mined
@@ -1625,6 +1699,7 @@ def new_emergency_report():
 
 
 @app.route('/emergencies/all', methods=['GET'])
+@admin_required
 def get_all_emergencies():
     """
     Returns all emergencies (mined + unmined) for admin view.
@@ -1888,32 +1963,6 @@ def volunteer_update():
 # --- Auto Mining (removed - now mines immediately on each emergency submission) ---
 # Blocks are now created automatically when each emergency is submitted
 # No background timer needed - one block per emergency report
-
-
-# --- JWT Verification Decorator ---
-def verify_jwt_token(f):
-    """Decorator to verify JWT token for admin routes."""
-    from functools import wraps
-
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        token = request.headers.get('Authorization')
-        if not token:
-            return jsonify({'status': 'error', 'message': 'No token provided'}), 401
-
-        try:
-            if token.startswith('Bearer '):
-                token = token[7:]
-            decoded = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-            request.current_user = decoded.get('username')
-        except jwt.ExpiredSignatureError:
-            return jsonify({'status': 'error', 'message': 'Token expired'}), 401
-        except jwt.InvalidTokenError:
-            return jsonify({'status': 'error', 'message': 'Invalid token'}), 401
-
-        return f(*args, **kwargs)
-
-    return decorated_function
 
 
 # --- Part 8: Main Execution ---
